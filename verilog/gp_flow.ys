@@ -1,0 +1,56 @@
+# gp_flow.ys — SLG46826 向け合成スクリプト
+# 使い方:
+#   yosys -p "read_verilog top.v; hierarchy -top top; script gp_flow.ys; write_verilog -noattr out.v"
+#   （-s で渡すと -p より先に実行されて設計が空になるので注意）
+# 出力: 資源使用量の stat。.ys スクリプトは引数を受け取れないので、
+#       ネットリスト（GP_* セル）の出力先は上のように呼び出し側の write_verilog で指定する。
+#       write_verilog を付けなければ資源チェックだけを行う。
+
+read_verilog -lib gp_cells.v
+hierarchy -check
+proc
+flatten
+opt_expr
+opt_clean
+# カウンタなどの複雑なロジックは汎用のゲートに分解する
+synth -run coarse
+opt -full
+memory_map
+opt -full
+techmap
+opt -fast
+
+# GreenPAK の DFF/LATCH が実現できる形に寄せる:
+#   DFF  : 立ち上がりエッジのみ
+#   LATCH: CLK が Low のとき透過（データシートの LATCH モード）
+#   リセット: nRST か nSET のどちらか一方（Low でアクティブ）
+#   初期値: 0 か 1（01）
+# 立ち下がりエッジのクロック、High で透過のラッチ、アクティブ High のリセットは、
+# 反転用の LUT が追加される（GUI でピンや DFF の極性設定に吸収できることが多い）
+dfflegalize -cell $_DFF_P_ 01 -cell $_DFF_PN0_ 01 -cell $_DFF_PN1_ 01 -cell $_DLATCH_N_ 01 -cell $_DLATCH_NN0_ 01 -cell $_DLATCH_NN1_ 01
+# dfflegalize は反転用インバータを FF ごとに入れるので、同じものをまとめる
+opt_merge
+opt_clean
+
+# LUT マッピング。-luts は 1〜4 入力 LUT の面積コスト。
+# SLG46826 の 4bit LUT は 1 個だけなので、4 入力のコストを高くしてなるべく避ける
+abc -lut 3
+opt_clean
+
+techmap -map gp_map.v
+opt_clean
+clean -purge
+
+# ---- 資源チェック（SLG46826 の上限。カウンタ用マクロセルを使う分だけ実際の余裕は減る）----
+#   4bit LUT       : 1 個
+#   3bit LUT       : 6 (CF) + 1 (pipe/ripple) + 7 (MF)  = 14 個
+#   2bit LUT       : 3 (CF) + 1 (PGEN)                  = 4 個（足りない分は 3bit LUT のスロットで代用）
+#   DFF/ラッチ     : 3 + 6 + 7 + 1                      = 17 個
+#   うち nRST/nSET 付き: 2bit 側の DFF0〜2 には nRST/nSET がないので 6 + 1 + 7 = 14 個
+#   LUT と DFF の合計: 11 (CF) + 8 (MF)                  = 19 個
+stat
+select -assert-max 1  t:GP_4LUT
+select -assert-max 15 t:GP_3LUT t:GP_4LUT
+select -assert-max 17 t:GP_DFF t:GP_DFFR t:GP_DFFS t:GP_DLATCH t:GP_DLATCHR t:GP_DLATCHS
+select -assert-max 14 t:GP_DFFR t:GP_DFFS t:GP_DLATCHR t:GP_DLATCHS
+select -assert-max 19 t:GP_*
